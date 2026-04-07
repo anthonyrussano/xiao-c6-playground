@@ -1,0 +1,6 @@
+firmware/
+__pycache__/
+.venv/
+data/xiao.db
+data/exports/
+data/visualizations/
