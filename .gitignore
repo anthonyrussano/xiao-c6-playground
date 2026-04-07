@@ -4,3 +4,7 @@ __pycache__/
 data/xiao.db
 data/exports/
 data/visualizations/
+
+# Secrets — never commit
+.env
+pico/config.py

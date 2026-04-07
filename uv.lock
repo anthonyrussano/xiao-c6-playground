@@ -707,6 +707,7 @@ dependencies = [
     { name = "pandas" },
     { name = "plotly" },
     { name = "pyserial" },
+    { name = "python-dotenv" },
     { name = "rich" },
     { name = "uvicorn", extra = ["standard"] },
 ]
@@ -718,6 +719,7 @@ requires-dist = [
     { name = "pandas", specifier = ">=2.0" },
     { name = "plotly", specifier = ">=5.0" },
     { name = "pyserial", specifier = ">=3.5" },
+    { name = "python-dotenv", specifier = ">=1.2.2" },
     { name = "rich", specifier = ">=13.0" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.20" },
 ]

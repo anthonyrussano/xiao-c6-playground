@@ -1,9 +1,12 @@
 """CLI entry point — `uv run xiao <command>`"""
 import sys
 import subprocess
+import tempfile
+import os
 from pathlib import Path
 
 import click
+from dotenv import dotenv_values
 from rich.console import Console
 from rich.table import Table
 
@@ -11,21 +14,39 @@ from .db import DB_PATH, get_connection, init_db
 
 console = Console()
 
+ENV_FILE = Path(__file__).parent.parent / ".env"
+
+
+def load_env() -> dict:
+    """Load .env from project root, fall back to environment variables."""
+    values = {}
+    if ENV_FILE.exists():
+        values = dotenv_values(ENV_FILE)
+    # Environment variables take precedence over .env file
+    for key in ("WIFI_SSID", "WIFI_PASSWORD", "CONTROL_SERVER",
+                "XIAO_PORT", "PICO_PORT", "KEYPAD_BRIGHTNESS", "POLL_INTERVAL"):
+        if key in os.environ:
+            values[key] = os.environ[key]
+    return values
+
+
+# ── collect ───────────────────────────────────────────────────────────────────
 
 @click.group()
 def cli():
     """XIAO ESP32-C6 data collection and visualization toolkit."""
 
 
-# ── collect ───────────────────────────────────────────────────────────────────
-
 @cli.command()
-@click.option("--port", default="/dev/ttyACM0", show_default=True)
+@click.option("--port", default=None, show_default=True,
+              help="Serial port (default: XIAO_PORT from .env or /dev/ttyACM1)")
 @click.option("--baud", default=115200, show_default=True)
 @click.option("--db",   default=None, help="Override SQLite path")
 @click.option("--note", default=None, help="Label for this session")
 def collect(port, baud, db, note):
     """Stream data from the board into SQLite."""
+    env = load_env()
+    port = port or env.get("XIAO_PORT", "/dev/ttyACM1")
     from .collector import collect as _collect
     _collect(port=port, baud=baud, db_path=db, note=note)
 
@@ -62,14 +83,16 @@ def serve(host, port):
 
 @cli.command()
 @click.argument("script", default="board/code.py")
-@click.option("--port", "serial_port", default="/dev/ttyACM0", show_default=True)
+@click.option("--port", "serial_port", default=None,
+              help="Serial port (default: XIAO_PORT from .env or /dev/ttyACM1)")
 def deploy(script, serial_port):
-    """Deploy a CircuitPython script to the board as /code.py."""
+    """Deploy a CircuitPython script to the XIAO as /code.py."""
+    env = load_env()
+    serial_port = serial_port or env.get("XIAO_PORT", "/dev/ttyACM1")
     src = Path(script)
     if not src.exists():
         console.print(f"[red]Not found: {script}[/]")
         sys.exit(1)
-
     console.print(f"Deploying [cyan]{script}[/] → [yellow]{serial_port}:/code.py[/] …")
     r = subprocess.run(
         ["mpremote", "connect", serial_port, "cp", str(src), ":code.py"],
@@ -77,7 +100,6 @@ def deploy(script, serial_port):
     )
     if r.returncode == 0:
         console.print("[bold green]✓ Deployed.[/] Board will restart automatically.")
-        # Trigger soft reload
         subprocess.run(
             ["mpremote", "connect", serial_port, "exec",
              "import supervisor; supervisor.reload()"],
@@ -128,9 +150,9 @@ def stats(db):
             t.add_row(r[0], str(r[1]), str(r[2]), str(r[3]), str(r[4]))
         console.print(t)
 
-    peak = conn.execute("""
-        SELECT wall_time, count FROM crowd_snapshots ORDER BY count DESC LIMIT 1
-    """).fetchone()
+    peak = conn.execute(
+        "SELECT wall_time, count FROM crowd_snapshots ORDER BY count DESC LIMIT 1"
+    ).fetchone()
     if peak:
         console.print(f"\n[bold]Peak crowd:[/] {peak[1]} devices at {peak[0]}")
 
@@ -140,8 +162,8 @@ def stats(db):
 # ── control ───────────────────────────────────────────────────────────────────
 
 @cli.command()
-@click.option("--xiao-port", default="/dev/ttyACM1", show_default=True,
-              help="Serial port for the XIAO ESP32-C6")
+@click.option("--xiao-port", default=None,
+              help="Serial port for the XIAO (default: XIAO_PORT from .env)")
 @click.option("--host", default="0.0.0.0", show_default=True)
 @click.option("--port", default=8888, show_default=True)
 @click.option("--db",   default=None)
@@ -157,13 +179,15 @@ def control(xiao_port, host, port, db):
     """
     import uvicorn
     from .control_server import rt, app
-    rt.xiao_port = xiao_port
+    env = load_env()
+    rt.xiao_port = xiao_port or env.get("XIAO_PORT", "/dev/ttyACM1")
     if db:
         rt.db_path = Path(db)
     console.print(f"\n[bold green]Control server[/] → http://{host}:{port}")
-    console.print(f"[dim]XIAO port : {xiao_port}")
+    console.print(f"[dim]XIAO port : {rt.xiao_port}")
     console.print(f"DB path   : {rt.db_path}[/]")
-    console.print(f"\n[yellow]Set in pico/config.py:[/]  CONTROL_SERVER = \"http://<your-ip>:{port}\"")
+    console.print(f"\n[yellow]Pico config.py should have:[/]  "
+                  f"CONTROL_SERVER = \"{env.get('CONTROL_SERVER', f'http://<ip>:{port}')}\"")
     console.print("[dim]Ctrl+C to stop.[/]\n")
     uvicorn.run(app, host=host, port=port, log_level="warning")
 
@@ -171,23 +195,61 @@ def control(xiao_port, host, port, db):
 # ── deploy-pico ───────────────────────────────────────────────────────────────
 
 @cli.command("deploy-pico")
-@click.option("--port", "serial_port", default="/dev/ttyACM0", show_default=True,
-              help="Serial port for the Pico W")
+@click.option("--port", "serial_port", default=None,
+              help="Serial port for the Pico W (default: PICO_PORT from .env)")
 def deploy_pico(serial_port):
-    """Deploy pico/main.py + pico/config.py to the Pico W."""
-    files = [Path("pico/config.py"), Path("pico/main.py")]
-    for src in files:
-        if not src.exists():
-            console.print(f"[red]Not found: {src}[/]")
-            return
-        dest = f":{src.name}"
-        console.print(f"  Copying [cyan]{src}[/] → [yellow]{dest}[/]")
+    """Generate config.py from .env and deploy to the Pico W.
+
+    Reads credentials from .env — never stores secrets in the repo.
+    """
+    env = load_env()
+    serial_port = serial_port or env.get("PICO_PORT", "/dev/ttyACM0")
+
+    # Validate required keys
+    missing = [k for k in ("WIFI_SSID", "WIFI_PASSWORD", "CONTROL_SERVER")
+               if not env.get(k) or "your_" in env.get(k, "")]
+    if missing:
+        console.print(f"[red]Missing or placeholder values in .env: {', '.join(missing)}[/]")
+        console.print("[dim]Copy .env.example → .env and fill in your values.[/]")
+        sys.exit(1)
+
+    # Generate config.py content from .env values
+    config_content = f"""# Auto-generated by 'uv run xiao deploy-pico' — do not edit manually.
+# Edit .env and re-run deploy-pico to update.
+SSID           = {env['WIFI_SSID']!r}
+PASSWORD       = {env['WIFI_PASSWORD']!r}
+CONTROL_SERVER = {env['CONTROL_SERVER']!r}
+BRIGHTNESS     = {float(env.get('KEYPAD_BRIGHTNESS', 0.4))}
+POLL_INTERVAL  = {float(env.get('POLL_INTERVAL', 0.5))}
+"""
+
+    # Write generated config to a temp file, deploy it, then clean up
+    with tempfile.NamedTemporaryFile(mode="w", suffix="_pico_config.py",
+                                     delete=False) as tmp:
+        tmp.write(config_content)
+        tmp_path = tmp.name
+
+    try:
+        console.print(f"Deploying generated [cyan]config.py[/] (from .env) → "
+                      f"[yellow]{serial_port}:/config.py[/]")
         r = subprocess.run(
-            ["mpremote", "connect", serial_port, "cp", str(src), dest],
+            ["mpremote", "connect", serial_port, "cp", tmp_path, ":config.py"],
             capture_output=True, text=True,
         )
         if r.returncode != 0:
-            console.print(f"  [red]Failed:[/] {r.stderr.strip()}")
+            console.print(f"[red]config.py deploy failed:[/] {r.stderr.strip()}")
             return
-    console.print("[bold green]✓ Deployed.[/] Resetting Pico…")
-    subprocess.run(["mpremote", "connect", serial_port, "reset"], capture_output=True)
+
+        console.print(f"Deploying [cyan]pico/main.py[/] → [yellow]{serial_port}:/main.py[/]")
+        r = subprocess.run(
+            ["mpremote", "connect", serial_port, "cp", "pico/main.py", ":main.py"],
+            capture_output=True, text=True,
+        )
+        if r.returncode != 0:
+            console.print(f"[red]main.py deploy failed:[/] {r.stderr.strip()}")
+            return
+
+        console.print("[bold green]✓ Deployed.[/] Resetting Pico…")
+        subprocess.run(["mpremote", "connect", serial_port, "reset"], capture_output=True)
+    finally:
+        os.unlink(tmp_path)
